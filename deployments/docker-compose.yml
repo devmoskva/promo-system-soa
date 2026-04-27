@@ -1,0 +1,122 @@
+# docker-compose brings up the infrastructure dependencies for the system:
+# one Postgres instance (each service gets its own database on it) and one
+# Kafka broker in KRaft single-node mode. It also defines a `tests` service
+# that runs the Go test suite inside a container against that infrastructure.
+#
+# Typical flows:
+#
+#   # Run the full test suite in Docker (from scratch):
+#   docker compose -f deployments/docker-compose.yml \
+#       --profile testing up --build --exit-code-from tests
+#
+#   # Start just the infrastructure and run services from your host:
+#   docker compose -f deployments/docker-compose.yml up -d postgres kafka
+#
+# The `tests` profile isolates the tests container so `up` without a profile
+# brings up only Postgres + Kafka (useful for running services locally).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: promo-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Seed the three per-service databases on first boot. Postgres runs
+      # every *.sql in /docker-entrypoint-initdb.d/ once when the data dir
+      # is empty — no separate db-init container needed. This matters
+      # because compose's --exit-code-from auto-aborts the stack whenever
+      # any container exits, and a one-shot init container would trip that.
+      - ./pg-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # Wait for the three per-service DBs to actually exist, not just for
+      # postgres to accept connections. The init scripts take a moment to
+      # run after pg_isready first returns OK.
+      test: ["CMD-SHELL", "pg_isready -U postgres && psql -U postgres -lqt | cut -d '|' -f 1 | grep -qw stats"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  kafka:
+    # Confluent's official Kafka image. We use this instead of bitnami/kafka
+    # because Bitnami deprecated their public catalog on 2025-08-28 and the
+    # `bitnami/kafka:3.7` tag no longer resolves on Docker Hub. Confluent's
+    # image runs the same Apache Kafka and supports KRaft mode (no
+    # ZooKeeper); the env var names differ from Bitnami's but the setup is
+    # equivalent.
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: promo-kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      # Two listeners: one for other containers on the compose network
+      # (PLAINTEXT, used by the tests container), one for the controller
+      # quorum (internal-only).
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      # Single-node cluster — no replication.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      # Cap the Kafka JVM heap. Without this, the broker tries to allocate
+      # Kafka's 1GB default which gets OOM-killed (exit 137) on workstations
+      # with limited Docker memory. 512 MB is plenty for a single-node dev
+      # broker handling two topics with test traffic.
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+      # KRaft requires a stable cluster UUID; hard-code so the volume can be
+      # reused across restarts without re-formatting storage.
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    healthcheck:
+      # Use `nc` on port 9092 rather than the kafka-topics CLI because that
+      # CLI tries to list topics (a full protocol round-trip) which fails
+      # while the broker is still mid-startup. `nc -z` just checks the
+      # listener accepts connections, which is all we need to know for
+      # dependents to safely start. start_period gives the broker time to
+      # boot (KRaft storage format + controller quorum election + socket
+      # bind) before failures begin counting toward `retries`.
+      test: ["CMD-SHELL", "nc -z localhost 9092 || exit 1"]
+      start_period: 45s
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Runs the Go test suite inside a container. Uses a dedicated profile so
+  # that a plain `docker compose up` does NOT start it — only the explicit
+  # `--profile testing` invocation does.
+  tests:
+    profiles: ["testing"]
+    build:
+      context: ..
+      dockerfile: Dockerfile.test
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      # The pgtest helper reads POSTGRES_DSN to pick an admin connection
+      # point. Each test creates and drops its own database on that server.
+      POSTGRES_DSN: "postgres://postgres:postgres@postgres:5432/postgres?sslmode=disable"
+      # Migrations for e2e services point at the per-service databases.
+      USERS_DB_DSN: "postgres://postgres:postgres@postgres:5432/users?sslmode=disable"
+      POSTS_DB_DSN: "postgres://postgres:postgres@postgres:5432/posts?sslmode=disable"
+      STATS_DB_DSN: "postgres://postgres:postgres@postgres:5432/stats?sslmode=disable"
+      KAFKA_BROKERS: "kafka:9092"
+    # `-v` for verbose test output so CI logs show per-test pass/fail lines.
+    command: ["go", "test", "-v", "-timeout", "180s", "./..."]
+
+volumes:
+  postgres_data:

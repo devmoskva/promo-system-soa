@@ -1,0 +1,43 @@
+# Dockerfile.test — image used by `make test-docker` to run the full suite
+# inside a container against the dockerized Postgres + Kafka.
+#
+# We use the Ubuntu golang-* apt packages which ship the full dependency set
+# in GOPATH layout under /usr/share/gocode. This matches how the project is
+# developed and tested locally, so the container behavior is identical to a
+# developer workstation. No `go mod download` is needed.
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        golang-go \
+        golang-github-gin-gonic-gin-dev \
+        golang-github-google-uuid-dev \
+        golang-github-jackc-pgx-v4-dev \
+        golang-github-segmentio-kafka-go-dev \
+        golang-github-stretchr-testify-dev \
+        golang-golang-x-crypto-dev \
+        golang-google-grpc-dev \
+        golang-google-protobuf-dev \
+        golang-github-golang-protobuf-1-5-dev \
+        protobuf-compiler \
+        protoc-gen-go \
+        protoc-gen-go-grpc \
+        ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# Point GOPATH at the apt-provided dep tree plus a project-owned prefix, and
+# turn modules off so the build resolves imports from GOPATH. This is the
+# same environment the local Makefile uses.
+ENV GOPATH=/go:/usr/share/gocode
+ENV GO111MODULE=off
+ENV CGO_ENABLED=0
+
+WORKDIR /go/src/github.com/example/promo-system
+COPY . .
+
+# Default: run the whole suite. Override at runtime, e.g.:
+#   docker compose -f deployments/docker-compose.yml run --rm tests \
+#     go test ./tests/e2e/...
+CMD ["go", "test", "-timeout", "180s", "./..."]

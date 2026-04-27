@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package posts.v1;
+
+option go_package = "github.com/example/promo-system/proto/posts;postspb";
+
+service PostsService {
+  rpc CreatePromo(CreatePromoRequest) returns (CreatePromoResponse);
+  rpc GetPromo(GetPromoRequest) returns (GetPromoResponse);
+  rpc ListPromos(ListPromosRequest) returns (ListPromosResponse);
+  rpc DeletePromo(DeletePromoRequest) returns (DeletePromoResponse);
+}
+
+message Promo {
+  string id = 1;
+  string owner_id = 2;
+  string code = 3;
+  string description = 4;
+  int32 discount_percent = 5;
+  int64 created_at = 6;
+}
+
+message CreatePromoRequest {
+  string owner_id = 1;
+  string code = 2;
+  string description = 3;
+  int32 discount_percent = 4;
+}
+
+message CreatePromoResponse {
+  Promo promo = 1;
+}
+
+message GetPromoRequest {
+  string id = 1;
+}
+
+message GetPromoResponse {
+  Promo promo = 1;
+}
+
+message ListPromosRequest {
+  string owner_id = 1;
+  int32 limit = 2;
+  int32 offset = 3;
+}
+
+message ListPromosResponse {
+  repeated Promo promos = 1;
+}
+
+message DeletePromoRequest {
+  string id = 1;
+}
+
+message DeletePromoResponse {
+  bool success = 1;
+}
